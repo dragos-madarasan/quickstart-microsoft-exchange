@@ -17,8 +17,8 @@ global:
   - us-west-2
   reporting: true
 tests:
-  exchange2019:
-    parameter_input: exchange2019.json
+  exchangeSE:
+    parameter_input: exchangeSE.json
     regions:
     # - ap-northeast-1
     # - ap-southeast-2

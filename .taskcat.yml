@@ -17,30 +17,7 @@ project:
   - us-west-2
   s3_bucket: ''
 tests:
-  exchange2016:
-    parameters:
-      AvailabilityZones: $[taskcat_getaz_2]
-      NumberOfRDGWHosts: '0'
-      DomainAdminPassword: $[taskcat_genpass_16]
-      KeyPairName: $[taskcat_getkeypair]
-      RDGWCIDR: 10.0.0.0/16
-      IncludeEdgeTransportRole: 'yes'
-      EncryptDataVolumes: 'true'
-      DeployLoadBalancer: 'false'
-      ThirdAZ: 'no'
-      ExchangeServerVersion: '2016'
-      QSS3BucketName: $[taskcat_autobucket]
-      QSS3BucketRegion: $[taskcat_current_region]
-    regions:
-    # - ap-northeast-1
-    # - ap-southeast-2
-    # - ap-northeast-2
-    # - ap-south-1
-    # - us-east-1
-    - eu-west-1
-    # - us-west-2
-    template: templates/exchange-main.template.yaml
-  exchange2019:
+  exchangeSE:
     parameters:
       AvailabilityZones: $[taskcat_getaz_2]
       DomainAdminPassword: $[taskcat_genpass_16]
@@ -50,11 +27,10 @@ tests:
       IncludeEdgeTransportRole: 'yes'
       EncryptDataVolumes: 'true'
       DeployLoadBalancer: 'false'
-      ExchangeServerVersion: '2019'
       ThirdAZ: 'no'
       QSS3BucketName: $[taskcat_autobucket]
       QSS3BucketRegion: $[taskcat_current_region]
-#      Exchange2019Source: 'override'
+#      ExchangeSource: 'override'
     regions:
     # - ap-northeast-1
     # - ap-southeast-2

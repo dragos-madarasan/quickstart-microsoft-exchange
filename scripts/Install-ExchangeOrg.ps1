@@ -9,10 +9,6 @@ param(
     [string]
     $DomainAdminUser,
 
-    [Parameter(Mandatory=$false)]
-    [string]
-    $ExchangeServerVersion,
-
     [Parameter(Mandatory=$true)]
     [string]
     $ExUserSecParam

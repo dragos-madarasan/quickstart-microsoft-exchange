@@ -1,13 +1,7 @@
 ﻿
 [CmdletBinding()]
 
-param(
-
-    [Parameter(Mandatory=$true)]
-    [string]
-    $ExchangeServerVersion
-
-)
+param()
 
 try {
     Start-Transcript -Path C:\cfn\log\Install-EdgePrerequisites.ps1.txt -Append
@@ -17,15 +11,12 @@ try {
 
     do {
         try {
-            if($ExchangeServerVersion -eq "2016") {
-               Install-WindowsFeature ADLDS -ErrorAction Stop
-               $Installed = $true
-            }
+            # Remote Registry must not be Disabled (Exchange SE prerequisite)
+            Set-Service -Name RemoteRegistry -StartupType Automatic
+            Start-Service -Name RemoteRegistry
 
-            elseif ($ExchangeServerVersion -eq "2019") {
-               Install-WindowsFeature ADLDS -ErrorAction Stop
-               $Installed = $true
-            }
+            Install-WindowsFeature ADLDS -ErrorAction Stop
+            $Installed = $true
         }
         catch {
             $exception = $_

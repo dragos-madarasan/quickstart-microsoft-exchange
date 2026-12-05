@@ -1,7 +1,7 @@
 ---
 AWSTemplateFormatVersion: '2010-09-09'
 Description: This template deploys two Windows Server Failover Clustering (Exchange) and
-  Exchange Server 2016 or 2019. This template also deploys the required AD architecture
+  Exchange Server Subscription Edition (SE). This template also deploys the required AD architecture
   outlined in "Implementing Active Directory Domain Services in the AWS Cloud" **WARNING**
   This template creates Amazon EC2 Windows instance and related resources. You will
   be billed for the AWS resources used if you create a stack from this template. (qs-1qup6raep)
@@ -56,7 +56,6 @@ Metadata:
           default: Exchange Server Configuration
         Parameters:
           - EnableBackups
-          - ExchangeServerVersion
           - IncludeEdgeTransportRole
           - EdgeInstanceType
           - EdgeNode1NetBIOSName
@@ -67,9 +66,14 @@ Metadata:
           - EncryptDataVolumes
           - EncryptionKmsKey
           - SetupAppInsightsMonitoring
-          - VolumeIops
-          - VolumeSize
           - VolumeType
+          - VolumeSize
+          - VolumeIops
+          - VolumeThroughput
+          - LogVolumeType
+          - LogVolumeSize
+          - LogVolumeIops
+          - LogVolumeThroughput
       - Label:
           default: Load Balancer Configuration
         Parameters:
@@ -142,8 +146,6 @@ Metadata:
         default: Encrypt data volumes
       EncryptionKmsKey:
         default: KMS key to encrypt volumes
-      ExchangeServerVersion:
-        default: Exchange Server version
       ExchangeNode1NetBIOSName:
         default: Exchange Node 1 NetBIOS name
       ExchangeNode1PrivateIP1:
@@ -204,12 +206,22 @@ Metadata:
         default: Setup Application Insights Monitoring
       ThirdAZ:
         default: Third Availability Zone
-      VolumeIops:
-        default: Exchange Server volume IOPS
-      VolumeSize:
-        default: Exchange Server volume size (GiB)
       VolumeType:
-        default: Exchange Server volume type
+        default: Data volume type
+      VolumeSize:
+        default: Data volume size (GiB)
+      VolumeIops:
+        default: Data volume IOPS
+      VolumeThroughput:
+        default: Data volume throughput (MiB/s)
+      LogVolumeType:
+        default: Log volume type
+      LogVolumeSize:
+        default: Log volume size (GiB)
+      LogVolumeIops:
+        default: Log volume IOPS
+      LogVolumeThroughput:
+        default: Log volume throughput (MiB/s)
       VPCCIDR:
         default: VPC CIDR
 Parameters:
@@ -313,13 +325,13 @@ Parameters:
   EdgeInstanceType:
     Description: The Amazon EC2 instance type for the Exchange Edge Transport servers.
     Type: String
-    Default: m5.large
+    Default: m7i.large
     AllowedValues:
       - t3.large
-      - m5.large
-      - m5.xlarge
-      - m5.2xlarge
-      - m5.4xlarge
+      - m7i.large
+      - m7i.xlarge
+      - m7i.2xlarge
+      - m7i.4xlarge
     ConstraintDescription: Select a general purpose instance type
   EdgeNode1NetBIOSName:
     AllowedPattern: '^[a-zA-Z0-9]+$'
@@ -349,7 +361,7 @@ Parameters:
     AllowedValues:
       - 'false'
       - 'true'
-    Default: 'false'
+    Default: 'true'
     Description: Choose true to encrypt the data and log volumes on Exchange nodes.
     Type: String
   EnableReFSVolumes:
@@ -425,33 +437,34 @@ Parameters:
     Type: String
   ExchangeNodeInstanceType:
     AllowedValues:
-      - m5.xlarge
-      - r4.xlarge
-      - r4.2xlarge
-      - r4.4xlarge
-      - r4.8xlarge
+      - m7i.xlarge
+      - m8i.xlarge
       - r5.xlarge
       - r5.2xlarge
       - r5.4xlarge
       - r5.8xlarge
-    ConstraintDescription: Only EBS Optimized instance types r4.*, r5.* allowed
-    Default: r5.xlarge
+      - r6i.xlarge
+      - r6i.2xlarge
+      - r6i.4xlarge
+      - r6i.8xlarge
+      - r7i.xlarge
+      - r7i.2xlarge
+      - r7i.4xlarge
+      - r7i.8xlarge
+      - r8i.xlarge
+      - r8i.2xlarge
+      - r8i.4xlarge
+      - r8i.8xlarge
+    ConstraintDescription: Only EBS-optimized Nitro instance types m7i, m8i, r5, r6i, r7i and r8i are allowed
+    Default: r7i.xlarge
     Description: The Amazon EC2 instance type for the Exchange nodes.
-    Type: String
-  ExchangeServerVersion:
-    AllowedValues:
-      - '2016'
-      - '2019'
-    Default: '2019'
-    Description: Version of Exchange Server to install. Options include
-      either "2016" or "2019".
     Type: String
   FileServerInstanceType:
     Default: t3.small
     AllowedValues:
       - t3.small
       - t3.large
-      - m5.xlarge
+      - t3.xlarge
     Description: The Amazon EC2 instance type for the file-share witness server.
     Type: String
   FileServerNetBIOSName:
@@ -604,26 +617,69 @@ Parameters:
     Default: 10.0.0.0/16
     Description: CIDR Block for the VPC.
     Type: String
-  VolumeIops:
-    Default: '3000'
-    Description: The provisioned IOPS for the Exchange Data and Logs volumes.
-      This parameter is only applicable when Exchange Server Volume Type is set to "gp3".
-    MaxValue: '16000'
-    MinValue: '3000'
-    Type: Number
-  VolumeSize:
-    Default: '500'
-    Description: The volume size for the Exchange Data and Logs volumes.
-    MaxValue: '16000'
-    MinValue: '125'
-    Type: Number
   VolumeType:
     AllowedValues:
+      - gp3a
       - gp3
+      - io2a
       - st1
-    Default: gp3
-    Description: The volume type for the Exchange Data and Logs volumes.
+    Default: gp3a
+    Description: >-
+      The volume type for the Exchange data (D:) volume. gp3a and io2a are the adaptive
+      types, which bill for used storage rather than provisioned size. io2a ignores the throughput
+      parameter. st1 is HDD (throughput optimized) and ignores the IOPS and throughput parameters.
     Type: String
+  VolumeSize:
+    Default: '500'
+    Description: The volume size (GiB) for the Exchange data (D:) volume.
+    MaxValue: '65536'
+    MinValue: '125'
+    Type: Number
+  VolumeIops:
+    Default: '3000'
+    Description: >-
+      The provisioned IOPS for the Exchange data volume (minimum 1,000). Not used with st1.
+      gp3 and gp3a allow up to 80,000 (gp3 also allows at most 500 IOPS per GiB);
+      io2a allows up to 256,000 (at most 1,000 IOPS per GiB).
+    MaxValue: '256000'
+    MinValue: '1000'
+    Type: Number
+  VolumeThroughput:
+    Default: '250'
+    Description: >-
+      The provisioned throughput (MiB/s) for the Exchange data volume. Only used with gp3
+      and gp3a. Maximum 0.25 MiB/s per provisioned IOPS, up to 2,000.
+    MaxValue: '2000'
+    MinValue: '125'
+    Type: Number
+  LogVolumeType:
+    AllowedValues:
+      - gp3a
+      - gp3
+      - io2a
+    Default: gp3a
+    Description: The volume type for the Exchange transaction log (E:) volume.
+    Type: String
+  LogVolumeSize:
+    Default: '200'
+    Description: >-
+      The volume size (GiB) for the Exchange transaction log (E:) volume. Log volumes are
+      much smaller than data volumes, but must hold the logs that accumulate between backups.
+    MaxValue: '65536'
+    MinValue: '50'
+    Type: Number
+  LogVolumeIops:
+    Default: '3000'
+    Description: The provisioned IOPS for the Exchange log volume (minimum 1,000).
+    MaxValue: '256000'
+    MinValue: '1000'
+    Type: Number
+  LogVolumeThroughput:
+    Default: '125'
+    Description: The provisioned throughput (MiB/s) for the Exchange log volume. Only used with gp3 and gp3a.
+    MaxValue: '2000'
+    MinValue: '125'
+    Type: Number
 Conditions:
   IsTwoAz: !Equals
     - !Ref 'ThirdAZ'
@@ -764,7 +820,6 @@ Resources:
         EdgeNode2PrivateIP1: !Ref 'EdgeNode2PrivateIP1'
         EnableBackups: !Ref 'EnableBackups'
         EncryptionKmsKey: !Ref 'EncryptionKmsKey'
-        ExchangeServerVersion: !Ref 'ExchangeServerVersion'
         EnableReFSVolumes: !Ref 'EnableReFSVolumes'
         EncryptDataVolumes: !Ref 'EncryptDataVolumes'
         FileServerInstanceType: !Ref 'FileServerInstanceType'
@@ -793,6 +848,11 @@ Resources:
         VolumeSize: !Ref 'VolumeSize'
         VolumeType: !Ref 'VolumeType'
         VolumeIops: !Ref 'VolumeIops'
+        VolumeThroughput: !Ref 'VolumeThroughput'
+        LogVolumeType: !Ref 'LogVolumeType'
+        LogVolumeSize: !Ref 'LogVolumeSize'
+        LogVolumeIops: !Ref 'LogVolumeIops'
+        LogVolumeThroughput: !Ref 'LogVolumeThroughput'
         ExchangeNodeInstanceType: !Ref 'ExchangeNodeInstanceType'
         ExchangeNode1NetBIOSName: !Ref 'ExchangeNode1NetBIOSName'
         ExchangeNode1PrivateIP1: !Ref 'ExchangeNode1PrivateIP1'
