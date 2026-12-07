@@ -669,7 +669,7 @@ Mappings:
   MediaLinksMapper:
     VisualCRuntime:
       2012x64: https://download.microsoft.com/download/1/6/B/16B06F60-3B20-4FF2-B699-5E9B7962F9AE/VSU_4/vcredist_x64.exe
-      2013x64: https://download.microsoft.com/download/2/E/6/2E61CFA4-993B-4DD4-91DA-3737CD5CD6E3/vcredist_x64.exe
+      2013x64: https://download.visualstudio.microsoft.com/download/pr/10912041/cee5d6bca2ddbcd039da727bf4acb48a/vcredist_x64.exe
     UrlRewrite:
       v21: https://download.microsoft.com/download/1/2/8/128E2E22-C1B9-44A4-BE2A-5859ED1D4592/rewrite_amd64_en-US.msi
 Resources:
@@ -818,31 +818,20 @@ Resources:
         PolicyDocument:
           Version: '2012-10-17'
           Statement:
+          # Node2 UserData starts the automation; the automation itself runs as ExchangeAutomationRole
           - Effect: Allow
             Action: ssm:StartAutomationExecution
-            Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-definition/${AWSQuickstartExchange}:$DEFAULT
-          - Effect: Allow
-            Action: ssm:SendCommand
             Resource:
-            - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:*:document/AWS-RunPowerShellScript
+            - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-definition/${AWSQuickstartExchange}:$DEFAULT
+            # SSM also evaluates the document ARN and the new execution's ARN; without them the call fails with AccessDenied
+            - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:document/${AWSQuickstartExchange}
+            - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:automation-execution/*
           - Effect: Allow
-            Action: ssm:SendCommand
-            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Action: iam:PassRole
+            Resource: !GetAtt ExchangeAutomationRole.Arn
             Condition:
               StringEquals:
-                'ssm:ResourceTag/aws:cloudformation:stack-name': !Ref AWS::StackName
-          - Sid: ReadOperations
-            Effect: Allow
-            Action:
-            - ec2:DescribeInstances
-            - ssm:DescribeInstanceInformation
-            - ssm:GetCommandInvocation
-            - ssm:ListCommands
-            - ssm:ListCommandInvocations
-            Resource: '*'
-          - Effect: Allow
-            Action: cloudformation:SignalResource
-            Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
+                'iam:PassedToService': ssm.amazonaws.com
       - PolicyName: Exchange-S3-List
         PolicyDocument:
           Version: '2012-10-17'
@@ -865,6 +854,54 @@ Resources:
             - ec2.amazonaws.com
           Effect: Allow
         Version: '2012-10-17'
+  ExchangeAutomationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Role assumed by the AWSQuickstartExchange SSM Automation document
+      Path: /
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: ssm.amazonaws.com
+          Action: sts:AssumeRole
+          Condition:
+            StringEquals:
+              'aws:SourceAccount': !Ref AWS::AccountId
+      Policies:
+      - PolicyName: Exchange-Automation
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: ssm:SendCommand
+            Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:*:document/AWS-RunPowerShellScript
+          - Effect: Allow
+            Action: ssm:SendCommand
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Condition:
+              StringEquals:
+                'ssm:ResourceTag/aws:cloudformation:stack-name': !Ref AWS::StackName
+          - Sid: ReadOperations
+            Effect: Allow
+            Action:
+            - ec2:DescribeInstances
+            - ssm:DescribeInstanceInformation
+            - ssm:GetCommandInvocation
+            - ssm:ListCommands
+            - ssm:ListCommandInvocations
+            Resource: '*'
+          - Effect: Allow
+            Action: cloudformation:SignalResource
+            Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
+          - Sid: ConfigureIMDS
+            Effect: Allow
+            Action: ec2:ModifyInstanceMetadataOptions
+            Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+            Condition:
+              StringEquals:
+                'aws:ResourceTag/aws:cloudformation:stack-name': !Ref AWS::StackName
   ExchangeProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
@@ -963,13 +1000,10 @@ Resources:
     Type: AWS::EC2::Instance
   ExchangeNode2:
     Type: AWS::EC2::Instance
-    # Launched after Node1: its UserData starts the SSM Automation that configures every instance in the stack,
-    # and the automation signals this resource when the deployment is complete.
+    # Launched after Node1: its UserData starts the SSM Automation that configures every instance in the stack.
+    # The automation signals ExchangeConfigurationComplete, not this instance: the instance must complete right
+    # away, because its data and log volumes are only created once it exists.
     DependsOn: ExchangeNode1
-    CreationPolicy:
-      ResourceSignal:
-        Count: 1
-        Timeout: PT240M
     Properties:
       BlockDeviceMappings:
       - DeviceName: /dev/sda1
@@ -1005,6 +1039,7 @@ Resources:
           - |
             <powershell>
             $Params = @{
+                AutomationAssumeRole = '${ExchangeAutomationRole.Arn}'
                 StackName = '${AWS::StackName}'
                 ExpectedInstanceNames = '${ExpectedNames}'
                 DomainDNSName = '${DomainDNSName}'
@@ -1012,6 +1047,11 @@ Resources:
                 ExchangeAdminSecretArn = '${ExchangeAdminSecrets}'
                 ExchangeNode1NetBIOSName = '${ExchangeNode1NetBIOSName}'
                 ExchangeNode2NetBIOSName = '${ExchangeNode2NetBIOSName}'
+                ExchangeNode3NetBIOSName = '${Node3Name}'
+                EdgeNode1NetBIOSName = '${Edge1Name}'
+                EdgeNode2NetBIOSName = '${Edge2Name}'
+                EdgeNode1PrivateIP = '${EdgeNode1PrivateIP1}'
+                EdgeNode2PrivateIP = '${EdgeNode2PrivateIP1}'
                 FileServerNetBIOSName = '${FileServerName}'
                 DataVolumeSizeGiB = '${VolumeSize}'
                 LogVolumeSizeGiB = '${LogVolumeSize}'
@@ -1024,7 +1064,21 @@ Resources:
                 QSS3BucketRegion = '${S3BucketRegion}'
                 QSS3KeyPrefix = '${QSS3KeyPrefix}'
             }
-            Start-SSMAutomationExecution -DocumentName '${AWSQuickstartExchange}' -Parameter $Params
+            # Retry: the instance role can take a while to become usable, and a silent failure here
+            # would leave the stack waiting for the whole CreationPolicy timeout
+            $Started = $false
+            For ($Attempt = 1; $Attempt -le 10 -and -not $Started; $Attempt++) {
+                Try {
+                    $Null = Start-SSMAutomationExecution -DocumentName '${AWSQuickstartExchange}' -Parameter $Params -ErrorAction Stop
+                    $Started = $true
+                } Catch {
+                    Write-Output "Attempt $Attempt to start the SSM automation failed: $($_.Exception.Message)"
+                    Start-Sleep -Seconds 30
+                }
+            }
+            If (-not $Started) {
+                & cfn-signal.exe -e 1 --reason 'Could not start the SSM automation' --stack '${AWS::StackName}' --resource ExchangeConfigurationComplete --region '${AWS::Region}'
+            }
             </powershell>
           - S3BucketName: !If [UsingDefaultBucket, !Sub '${QSS3BucketName}-${AWS::Region}', !Ref QSS3BucketName]
             S3BucketRegion: !If [UsingDefaultBucket, !Ref 'AWS::Region', !Ref QSS3BucketRegion]
@@ -1037,6 +1091,9 @@ Resources:
                 - !If [DeployEdge, !Ref EdgeNode1NetBIOSName, 'None']
                 - !If [DeployEdge, !Ref EdgeNode2NetBIOSName, 'None']
             FileServerName: !If [IsTwoNode, !Ref FileServerNetBIOSName, 'None']
+            Node3Name: !If [ThirdAzIsFullNode, !Ref ExchangeNode3NetBIOSName, 'None']
+            Edge1Name: !If [DeployEdge, !Ref EdgeNode1NetBIOSName, 'None']
+            Edge2Name: !If [DeployEdge, !Ref EdgeNode2NetBIOSName, 'None']
             VisualC2012Source: !FindInMap [MediaLinksMapper, VisualCRuntime, 2012x64]
             VisualC2013Source: !FindInMap [MediaLinksMapper, VisualCRuntime, 2013x64]
             UrlRewriteSource: !FindInMap [MediaLinksMapper, UrlRewrite, v21]
@@ -1082,13 +1139,20 @@ Resources:
     Type: AWS::SSM::Document
     Properties:
       DocumentType: Automation
+      # Update the document in place (new version) so its name, which Node2's UserData references, never changes.
+      # With the default (Replace) every content change renames the document and restarts Node2.
+      UpdateMethod: NewVersion
       Tags:
         - Key: StackName
           Value: !Ref AWS::StackName
       Content:
         schemaVersion: '0.3'
         description: 'Deploy Exchange Server SE with SSM Automation and PowerShell DSC'
+        assumeRole: '{{AutomationAssumeRole}}'
         parameters:
+          AutomationAssumeRole:
+            type: String
+            description: 'ARN of the role the automation runs as (the stack output AutomationAssumeRoleArn)'
           StackName:
             type: String
             description: 'Name of the stack. Used to find the instances and to signal CloudFormation'
@@ -1110,6 +1174,21 @@ Resources:
           ExchangeNode2NetBIOSName:
             type: String
             description: 'NetBIOS name of the second Exchange node'
+          ExchangeNode3NetBIOSName:
+            type: String
+            description: 'NetBIOS name of the third Exchange node (ThirdAZ=full), or None when it is not deployed'
+          EdgeNode1NetBIOSName:
+            type: String
+            description: 'NetBIOS name of the first Edge Transport server, or None when Edge servers are not deployed'
+          EdgeNode2NetBIOSName:
+            type: String
+            description: 'NetBIOS name of the second Edge Transport server, or None when Edge servers are not deployed'
+          EdgeNode1PrivateIP:
+            type: String
+            description: 'Private IP of the first Edge Transport server'
+          EdgeNode2PrivateIP:
+            type: String
+            description: 'Private IP of the second Edge Transport server'
           FileServerNetBIOSName:
             type: String
             description: 'NetBIOS name of the file share witness server, or None when it is not deployed'
@@ -1147,7 +1226,9 @@ Resources:
           - name: waitForSsm
             action: aws:executeScript
             onFailure: step:signalfailure
-            timeoutSeconds: 1800
+            # aws:executeScript runs for at most 600 seconds, so each attempt waits up to 9 minutes and the step retries
+            timeoutSeconds: 600
+            maxAttempts: 3
             inputs:
               Runtime: python3.11
               Handler: handler
@@ -1165,7 +1246,7 @@ Resources:
                     names = [n for n in events['ExpectedInstanceNames'].split(',') if n and n != 'None']
                     ec2 = boto3.client('ec2')
                     ssm = boto3.client('ssm')
-                    deadline = time.time() + 1500
+                    deadline = time.time() + 540
                     missing = names
                     while time.time() < deadline:
                         resp = ec2.describe_instances(Filters=[
@@ -1272,13 +1353,50 @@ Resources:
                       Write-Output "Failed to download the Exchange PS Module from S3 $_"
                       Exit 1
                   }
+                  # install the pinned DSC modules before importing Module-Exchange,
+                  # because its Configuration blocks resolve Import-DscResource when the module is imported
+                  $Modules = @(
+                      @{ Name = 'ComputerManagementDsc'; Version = '10.0.0' },
+                      @{ Name = 'StorageDsc';            Version = '6.0.1' },
+                      @{ Name = 'FailoverClusterDsc';    Version = '2.2.0' },
+                      @{ Name = 'ExchangeDsc';           Version = '2.0.0' }
+                  )
+                  # PowerShell Gallery can have short outages; retry each call, and skip modules already installed at the pinned version
+                  Function Invoke-WithRetry {
+                      Param ([ScriptBlock]$Action, [String]$Description)
+                      For ($Attempt = 1; $Attempt -le 5; $Attempt++) {
+                          Try {
+                              & $Action
+                              Return
+                          } Catch [System.Exception] {
+                              Write-Output "Attempt $Attempt to $Description failed: $_"
+                              If ($Attempt -eq 5) { Exit 1 }
+                              Start-Sleep -Seconds (30 * $Attempt)
+                          }
+                      }
+                  }
+                  If (-not (Get-PackageProvider -ListAvailable -Name 'NuGet' -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [Version]'2.8.5' })) {
+                      Write-Output 'Installing NuGet Package Provider'
+                      Invoke-WithRetry -Description 'install the NuGet Package Provider' -Action { $Null = Install-PackageProvider -Name 'NuGet' -MinimumVersion '2.8.5' -Force -ErrorAction Stop }
+                  }
+                  Foreach ($Module in $Modules) {
+                      If (Get-Module -ListAvailable -Name $Module.Name | Where-Object { $_.Version -eq [Version]$Module.Version }) {
+                          Write-Output "$($Module.Name) $($Module.Version) is already installed"
+                          Continue
+                      }
+                      If ((Get-PSRepository -Name 'PSGallery').InstallationPolicy -ne 'Trusted') {
+                          Write-Output 'Setting PSGallery Repository to trusted'
+                          Invoke-WithRetry -Description 'set the PSGallery Repository to trusted' -Action { Set-PSRepository -Name 'PSGallery' -InstallationPolicy 'Trusted' -ErrorAction Stop }
+                      }
+                      Write-Output "Installing $($Module.Name) $($Module.Version)"
+                      Invoke-WithRetry -Description "install $($Module.Name) $($Module.Version)" -Action { Install-Module -Name $Module.Name -RequiredVersion $Module.Version -Force -ErrorAction Stop }
+                  }
                   Try {
                       Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
                   } Catch [System.Exception] {
                       Write-Output "Failed to import the Exchange PS Module $_"
                       Exit 1
                   }
-                  Install-DscModules
                   Invoke-PreConfig
                   Invoke-LcmConfig
               CloudWatchOutputConfig:
@@ -1352,13 +1470,50 @@ Resources:
                       Write-Output "Failed to download the Exchange PS Module from S3 $_"
                       Exit 1
                   }
+                  # Same approach as the AD Quick Start: install the pinned DSC modules before importing Module-Exchange,
+                  # because its Configuration blocks resolve Import-DscResource when the module is imported
+                  $Modules = @(
+                      @{ Name = 'ComputerManagementDsc'; Version = '10.0.0' },
+                      @{ Name = 'StorageDsc';            Version = '6.0.1' },
+                      @{ Name = 'FailoverClusterDsc';    Version = '2.2.0' },
+                      @{ Name = 'ExchangeDsc';           Version = '2.0.0' }
+                  )
+                  # PowerShell Gallery has short outages; retry each call, and skip modules already installed at the pinned version
+                  Function Invoke-WithRetry {
+                      Param ([ScriptBlock]$Action, [String]$Description)
+                      For ($Attempt = 1; $Attempt -le 5; $Attempt++) {
+                          Try {
+                              & $Action
+                              Return
+                          } Catch [System.Exception] {
+                              Write-Output "Attempt $Attempt to $Description failed: $_"
+                              If ($Attempt -eq 5) { Exit 1 }
+                              Start-Sleep -Seconds (30 * $Attempt)
+                          }
+                      }
+                  }
+                  If (-not (Get-PackageProvider -ListAvailable -Name 'NuGet' -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [Version]'2.8.5' })) {
+                      Write-Output 'Installing NuGet Package Provider'
+                      Invoke-WithRetry -Description 'install the NuGet Package Provider' -Action { $Null = Install-PackageProvider -Name 'NuGet' -MinimumVersion '2.8.5' -Force -ErrorAction Stop }
+                  }
+                  Foreach ($Module in $Modules) {
+                      If (Get-Module -ListAvailable -Name $Module.Name | Where-Object { $_.Version -eq [Version]$Module.Version }) {
+                          Write-Output "$($Module.Name) $($Module.Version) is already installed"
+                          Continue
+                      }
+                      If ((Get-PSRepository -Name 'PSGallery').InstallationPolicy -ne 'Trusted') {
+                          Write-Output 'Setting PSGallery Repository to trusted'
+                          Invoke-WithRetry -Description 'set the PSGallery Repository to trusted' -Action { Set-PSRepository -Name 'PSGallery' -InstallationPolicy 'Trusted' -ErrorAction Stop }
+                      }
+                      Write-Output "Installing $($Module.Name) $($Module.Version)"
+                      Invoke-WithRetry -Description "install $($Module.Name) $($Module.Version)" -Action { Install-Module -Name $Module.Name -RequiredVersion $Module.Version -Force -ErrorAction Stop }
+                  }
                   Try {
                       Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
                   } Catch [System.Exception] {
                       Write-Output "Failed to import the Exchange PS Module $_"
                       Exit 1
                   }
-                  Install-DscModules
                   Invoke-PreConfig
                   Invoke-LcmConfig
               CloudWatchOutputConfig:
@@ -1406,7 +1561,7 @@ Resources:
                       Exit 1
                   }
                   $DaSecret = Get-SecretInfo -Domain '{{DomainNetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
-                  Set-MailboxDscConfiguration -DaCredentials $DaSecret.DomainCredentials -DomainDNSName '{{DomainDNSName}}' -InstanceNetBIOSName '{{ExchangeNode1NetBIOSName}}' -DataVolumeSizeGiB {{DataVolumeSizeGiB}} -LogVolumeSizeGiB {{LogVolumeSizeGiB}} -EnableReFSVolumes '{{EnableReFSVolumes}}' -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}'
+                  Set-MailboxDscConfiguration -DaCredentials $DaSecret.DomainCredentials -DomainDNSName '{{DomainDNSName}}' -InstanceNetBIOSName '{{ExchangeNode1NetBIOSName}}' -DataVolumeSizeGiB {{DataVolumeSizeGiB}} -LogVolumeSizeGiB {{LogVolumeSizeGiB}} -EnableReFSVolumes '{{EnableReFSVolumes}}' -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}' -ServerIndex 1 -PrepareOrganization
               CloudWatchOutputConfig:
                 CloudWatchOutputEnabled: true
                 CloudWatchLogGroupName: !Ref QuickStartLogs
@@ -1433,6 +1588,892 @@ Resources:
               CloudWatchOutputConfig:
                 CloudWatchOutputEnabled: true
                 CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: node2Bootstrap
+          - name: node2Bootstrap
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                  $ModuleDir = 'C:\AWSQuickstart\Module-Exchange'
+                  $S3KeyPrefix = '{{QSS3KeyPrefix}}'.TrimEnd('/')
+                  Try {
+                      $Null = New-Item -Path $ModuleDir -ItemType 'Directory' -Force -ErrorAction Stop
+                      $Null = Read-S3Object -BucketName '{{QSS3BucketName}}' -Key "$S3KeyPrefix/scripts/Modules/Module-Exchange/Module-Exchange.psm1" -File "$ModuleDir\Module-Exchange.psm1" -Region '{{QSS3BucketRegion}}' -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to download the Exchange PS Module from S3 $_"
+                      Exit 1
+                  }
+                  # install the pinned DSC modules before importing Module-Exchange,
+                  # because its Configuration blocks resolve Import-DscResource when the module is imported
+                  $Modules = @(
+                      @{ Name = 'ComputerManagementDsc'; Version = '10.0.0' },
+                      @{ Name = 'StorageDsc';            Version = '6.0.1' },
+                      @{ Name = 'FailoverClusterDsc';    Version = '2.2.0' },
+                      @{ Name = 'ExchangeDsc';           Version = '2.0.0' }
+                  )
+                  # PowerShell Gallery can have short outages; retry each call, and skip modules already installed at the pinned version
+                  Function Invoke-WithRetry {
+                      Param ([ScriptBlock]$Action, [String]$Description)
+                      For ($Attempt = 1; $Attempt -le 5; $Attempt++) {
+                          Try {
+                              & $Action
+                              Return
+                          } Catch [System.Exception] {
+                              Write-Output "Attempt $Attempt to $Description failed: $_"
+                              If ($Attempt -eq 5) { Exit 1 }
+                              Start-Sleep -Seconds (30 * $Attempt)
+                          }
+                      }
+                  }
+                  If (-not (Get-PackageProvider -ListAvailable -Name 'NuGet' -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [Version]'2.8.5' })) {
+                      Write-Output 'Installing NuGet Package Provider'
+                      Invoke-WithRetry -Description 'install the NuGet Package Provider' -Action { $Null = Install-PackageProvider -Name 'NuGet' -MinimumVersion '2.8.5' -Force -ErrorAction Stop }
+                  }
+                  Foreach ($Module in $Modules) {
+                      If (Get-Module -ListAvailable -Name $Module.Name | Where-Object { $_.Version -eq [Version]$Module.Version }) {
+                          Write-Output "$($Module.Name) $($Module.Version) is already installed"
+                          Continue
+                      }
+                      If ((Get-PSRepository -Name 'PSGallery').InstallationPolicy -ne 'Trusted') {
+                          Write-Output 'Setting PSGallery Repository to trusted'
+                          Invoke-WithRetry -Description 'set the PSGallery Repository to trusted' -Action { Set-PSRepository -Name 'PSGallery' -InstallationPolicy 'Trusted' -ErrorAction Stop }
+                      }
+                      Write-Output "Installing $($Module.Name) $($Module.Version)"
+                      Invoke-WithRetry -Description "install $($Module.Name) $($Module.Version)" -Action { Install-Module -Name $Module.Name -RequiredVersion $Module.Version -Force -ErrorAction Stop }
+                  }
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Invoke-PreConfig
+                  Invoke-LcmConfig
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: node2Media
+          - name: node2Media
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 7200
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '7200'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Receive-ExchangeMedia -ExchangeSource '{{ExchangeSource}}'
+                  Receive-Prerequisites -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}'
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: node2Mof
+          - name: node2Mof
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  $DaSecret = Get-SecretInfo -Domain '{{DomainNetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
+                  Set-MailboxDscConfiguration -DaCredentials $DaSecret.DomainCredentials -DomainDNSName '{{DomainDNSName}}' -InstanceNetBIOSName '{{ExchangeNode2NetBIOSName}}' -DataVolumeSizeGiB {{DataVolumeSizeGiB}} -LogVolumeSizeGiB {{LogVolumeSizeGiB}} -EnableReFSVolumes '{{EnableReFSVolumes}}' -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}' -ServerIndex 2
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: node2Run
+          - name: node2Run
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 10800
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '10800'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Start-DscConfiguration 'C:\AWSQuickstart\ConfigInstance' -Wait -Verbose -Force
+                  Invoke-DscStatusCheck
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: checkNode3
+          - name: checkNode3
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: node3InstanceId
+                  Not:
+                    Variable: '{{ExchangeNode3NetBIOSName}}'
+                    StringEquals: None
+              Default: checkWitness
+          - name: node3InstanceId
+            action: aws:executeAwsApi
+            onFailure: step:signalfailure
+            inputs:
+              Service: ec2
+              Api: DescribeInstances
+              Filters:
+                - Name: tag:Name
+                  Values: ['{{ExchangeNode3NetBIOSName}}']
+                - Name: tag:aws:cloudformation:stack-name
+                  Values: ['{{StackName}}']
+                - Name: instance-state-name
+                  Values: ['running']
+            outputs:
+              - Name: InstanceId
+                Selector: $.Reservations[0].Instances[0].InstanceId
+                Type: String
+            nextStep: node3Bootstrap
+          - name: node3Bootstrap
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node3InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                  $ModuleDir = 'C:\AWSQuickstart\Module-Exchange'
+                  $S3KeyPrefix = '{{QSS3KeyPrefix}}'.TrimEnd('/')
+                  Try {
+                      $Null = New-Item -Path $ModuleDir -ItemType 'Directory' -Force -ErrorAction Stop
+                      $Null = Read-S3Object -BucketName '{{QSS3BucketName}}' -Key "$S3KeyPrefix/scripts/Modules/Module-Exchange/Module-Exchange.psm1" -File "$ModuleDir\Module-Exchange.psm1" -Region '{{QSS3BucketRegion}}' -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to download the Exchange PS Module from S3 $_"
+                      Exit 1
+                  }
+                  # install the pinned DSC modules before importing Module-Exchange,
+                  # because its Configuration blocks resolve Import-DscResource when the module is imported
+                  $Modules = @(
+                      @{ Name = 'ComputerManagementDsc'; Version = '10.0.0' },
+                      @{ Name = 'StorageDsc';            Version = '6.0.1' },
+                      @{ Name = 'FailoverClusterDsc';    Version = '2.2.0' },
+                      @{ Name = 'ExchangeDsc';           Version = '2.0.0' }
+                  )
+                  # PowerShell Gallery can have short outages; retry each call, and skip modules already installed at the pinned version
+                  Function Invoke-WithRetry {
+                      Param ([ScriptBlock]$Action, [String]$Description)
+                      For ($Attempt = 1; $Attempt -le 5; $Attempt++) {
+                          Try {
+                              & $Action
+                              Return
+                          } Catch [System.Exception] {
+                              Write-Output "Attempt $Attempt to $Description failed: $_"
+                              If ($Attempt -eq 5) { Exit 1 }
+                              Start-Sleep -Seconds (30 * $Attempt)
+                          }
+                      }
+                  }
+                  If (-not (Get-PackageProvider -ListAvailable -Name 'NuGet' -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [Version]'2.8.5' })) {
+                      Write-Output 'Installing NuGet Package Provider'
+                      Invoke-WithRetry -Description 'install the NuGet Package Provider' -Action { $Null = Install-PackageProvider -Name 'NuGet' -MinimumVersion '2.8.5' -Force -ErrorAction Stop }
+                  }
+                  Foreach ($Module in $Modules) {
+                      If (Get-Module -ListAvailable -Name $Module.Name | Where-Object { $_.Version -eq [Version]$Module.Version }) {
+                          Write-Output "$($Module.Name) $($Module.Version) is already installed"
+                          Continue
+                      }
+                      If ((Get-PSRepository -Name 'PSGallery').InstallationPolicy -ne 'Trusted') {
+                          Write-Output 'Setting PSGallery Repository to trusted'
+                          Invoke-WithRetry -Description 'set the PSGallery Repository to trusted' -Action { Set-PSRepository -Name 'PSGallery' -InstallationPolicy 'Trusted' -ErrorAction Stop }
+                      }
+                      Write-Output "Installing $($Module.Name) $($Module.Version)"
+                      Invoke-WithRetry -Description "install $($Module.Name) $($Module.Version)" -Action { Install-Module -Name $Module.Name -RequiredVersion $Module.Version -Force -ErrorAction Stop }
+                  }
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Invoke-PreConfig
+                  Invoke-LcmConfig
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: node3Media
+          - name: node3Media
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 7200
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node3InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '7200'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Receive-ExchangeMedia -ExchangeSource '{{ExchangeSource}}'
+                  Receive-Prerequisites -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}'
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: node3Mof
+          - name: node3Mof
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node3InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  $DaSecret = Get-SecretInfo -Domain '{{DomainNetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
+                  Set-MailboxDscConfiguration -DaCredentials $DaSecret.DomainCredentials -DomainDNSName '{{DomainDNSName}}' -InstanceNetBIOSName '{{ExchangeNode3NetBIOSName}}' -DataVolumeSizeGiB {{DataVolumeSizeGiB}} -LogVolumeSizeGiB {{LogVolumeSizeGiB}} -EnableReFSVolumes '{{EnableReFSVolumes}}' -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}' -ServerIndex 3
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: node3Run
+          - name: node3Run
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 10800
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node3InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '10800'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Start-DscConfiguration 'C:\AWSQuickstart\ConfigInstance' -Wait -Verbose -Force
+                  Invoke-DscStatusCheck
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: checkWitness
+          - name: checkWitness
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: witnessMof
+                  Not:
+                    Variable: '{{FileServerNetBIOSName}}'
+                    StringEquals: None
+              Default: dagFirstMof
+          - name: witnessMof
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{fileServerInstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  $DaSecret = Get-SecretInfo -Domain '{{DomainNetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
+                  Set-FileServerDscConfiguration -DaCredentials $DaSecret.DomainCredentials -DomainDNSName '{{DomainDNSName}}' -InstanceNetBIOSName '{{FileServerNetBIOSName}}' -ConfigureWitness -DomainNetBIOSName '{{DomainNetBIOSName}}'
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: witnessRun
+          - name: witnessRun
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 7200
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{fileServerInstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '7200'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Start-DscConfiguration 'C:\AWSQuickstart\ConfigInstance' -Wait -Verbose -Force
+                  Invoke-DscStatusCheck
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: dagFirstMof
+          - name: dagFirstMof
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node1InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  # File server is the witness; without it (ThirdAZ=full) the third Exchange node is
+                  $Witness = If ('{{FileServerNetBIOSName}}' -ne 'None') { '{{FileServerNetBIOSName}}' } Else { '{{ExchangeNode3NetBIOSName}}' }
+                  $DaSecret = Get-SecretInfo -Domain '{{DomainNetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
+                  Set-MailboxDscConfiguration -DaCredentials $DaSecret.DomainCredentials -DomainDNSName '{{DomainDNSName}}' -InstanceNetBIOSName '{{ExchangeNode1NetBIOSName}}' -DataVolumeSizeGiB {{DataVolumeSizeGiB}} -LogVolumeSizeGiB {{LogVolumeSizeGiB}} -EnableReFSVolumes '{{EnableReFSVolumes}}' -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}' -ServerIndex 1 -PrepareOrganization -DagRole First -WitnessServer $Witness
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: dagFirstRun
+          - name: dagFirstRun
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node1InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Start-DscConfiguration 'C:\AWSQuickstart\ConfigInstance' -Wait -Verbose -Force
+                  Invoke-DscStatusCheck
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: dagAdditionalMof
+          - name: dagAdditionalMof
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  $DaSecret = Get-SecretInfo -Domain '{{DomainNetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
+                  Set-MailboxDscConfiguration -DaCredentials $DaSecret.DomainCredentials -DomainDNSName '{{DomainDNSName}}' -InstanceNetBIOSName '{{ExchangeNode2NetBIOSName}}' -DataVolumeSizeGiB {{DataVolumeSizeGiB}} -LogVolumeSizeGiB {{LogVolumeSizeGiB}} -EnableReFSVolumes '{{EnableReFSVolumes}}' -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}' -ServerIndex 2 -DagRole Additional -FirstNodeName '{{ExchangeNode1NetBIOSName}}'
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: dagAdditionalRun
+          - name: dagAdditionalRun
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 7200
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '7200'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Start-DscConfiguration 'C:\AWSQuickstart\ConfigInstance' -Wait -Verbose -Force
+                  Invoke-DscStatusCheck
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: checkEdge
+          - name: checkEdge
+            action: aws:branch
+            inputs:
+              Choices:
+                - NextStep: edge1InstanceId
+                  Not:
+                    Variable: '{{EdgeNode1NetBIOSName}}'
+                    StringEquals: None
+              Default: cleanupSetupAccount
+          - name: edge1InstanceId
+            action: aws:executeAwsApi
+            onFailure: step:signalfailure
+            inputs:
+              Service: ec2
+              Api: DescribeInstances
+              Filters:
+                - Name: tag:Name
+                  Values: ['{{EdgeNode1NetBIOSName}}']
+                - Name: tag:aws:cloudformation:stack-name
+                  Values: ['{{StackName}}']
+                - Name: instance-state-name
+                  Values: ['running']
+            outputs:
+              - Name: InstanceId
+                Selector: $.Reservations[0].Instances[0].InstanceId
+                Type: String
+            nextStep: edge1Bootstrap
+          - name: edge1Bootstrap
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{edge1InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                  $ModuleDir = 'C:\AWSQuickstart\Module-Exchange'
+                  $S3KeyPrefix = '{{QSS3KeyPrefix}}'.TrimEnd('/')
+                  Try {
+                      $Null = New-Item -Path $ModuleDir -ItemType 'Directory' -Force -ErrorAction Stop
+                      $Null = Read-S3Object -BucketName '{{QSS3BucketName}}' -Key "$S3KeyPrefix/scripts/Modules/Module-Exchange/Module-Exchange.psm1" -File "$ModuleDir\Module-Exchange.psm1" -Region '{{QSS3BucketRegion}}' -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to download the Exchange PS Module from S3 $_"
+                      Exit 1
+                  }
+                  # install the pinned DSC modules before importing Module-Exchange,
+                  # because its Configuration blocks resolve Import-DscResource when the module is imported
+                  $Modules = @(
+                      @{ Name = 'ComputerManagementDsc'; Version = '10.0.0' },
+                      @{ Name = 'StorageDsc';            Version = '6.0.1' },
+                      @{ Name = 'FailoverClusterDsc';    Version = '2.2.0' },
+                      @{ Name = 'ExchangeDsc';           Version = '2.0.0' }
+                  )
+                  # PowerShell Gallery can have short outages; retry each call, and skip modules already installed at the pinned version
+                  Function Invoke-WithRetry {
+                      Param ([ScriptBlock]$Action, [String]$Description)
+                      For ($Attempt = 1; $Attempt -le 5; $Attempt++) {
+                          Try {
+                              & $Action
+                              Return
+                          } Catch [System.Exception] {
+                              Write-Output "Attempt $Attempt to $Description failed: $_"
+                              If ($Attempt -eq 5) { Exit 1 }
+                              Start-Sleep -Seconds (30 * $Attempt)
+                          }
+                      }
+                  }
+                  If (-not (Get-PackageProvider -ListAvailable -Name 'NuGet' -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [Version]'2.8.5' })) {
+                      Write-Output 'Installing NuGet Package Provider'
+                      Invoke-WithRetry -Description 'install the NuGet Package Provider' -Action { $Null = Install-PackageProvider -Name 'NuGet' -MinimumVersion '2.8.5' -Force -ErrorAction Stop }
+                  }
+                  Foreach ($Module in $Modules) {
+                      If (Get-Module -ListAvailable -Name $Module.Name | Where-Object { $_.Version -eq [Version]$Module.Version }) {
+                          Write-Output "$($Module.Name) $($Module.Version) is already installed"
+                          Continue
+                      }
+                      If ((Get-PSRepository -Name 'PSGallery').InstallationPolicy -ne 'Trusted') {
+                          Write-Output 'Setting PSGallery Repository to trusted'
+                          Invoke-WithRetry -Description 'set the PSGallery Repository to trusted' -Action { Set-PSRepository -Name 'PSGallery' -InstallationPolicy 'Trusted' -ErrorAction Stop }
+                      }
+                      Write-Output "Installing $($Module.Name) $($Module.Version)"
+                      Invoke-WithRetry -Description "install $($Module.Name) $($Module.Version)" -Action { Install-Module -Name $Module.Name -RequiredVersion $Module.Version -Force -ErrorAction Stop }
+                  }
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Invoke-PreConfig
+                  Invoke-LcmConfig
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: edge1Media
+          - name: edge1Media
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 7200
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{edge1InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '7200'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Receive-ExchangeMedia -ExchangeSource '{{ExchangeSource}}'
+                  Receive-Prerequisites -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}'
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: edge1Mof
+          - name: edge1Mof
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{edge1InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  $DaSecret = Get-SecretInfo -Domain '{{EdgeNode1NetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
+                  Set-EdgeDscConfiguration -AdministratorPassword $DaSecret.UserPassword -DomainDNSName '{{DomainDNSName}}' -InstanceNetBIOSName '{{EdgeNode1NetBIOSName}}' -VisualC2012Source '{{VisualC2012Source}}'
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: edge1Run
+          - name: edge1Run
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 10800
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{edge1InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '10800'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Start-DscConfiguration 'C:\AWSQuickstart\ConfigInstance' -Wait -Verbose -Force
+                  Invoke-DscStatusCheck
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: edge2InstanceId
+          - name: edge2InstanceId
+            action: aws:executeAwsApi
+            onFailure: step:signalfailure
+            inputs:
+              Service: ec2
+              Api: DescribeInstances
+              Filters:
+                - Name: tag:Name
+                  Values: ['{{EdgeNode2NetBIOSName}}']
+                - Name: tag:aws:cloudformation:stack-name
+                  Values: ['{{StackName}}']
+                - Name: instance-state-name
+                  Values: ['running']
+            outputs:
+              - Name: InstanceId
+                Selector: $.Reservations[0].Instances[0].InstanceId
+                Type: String
+            nextStep: edge2Bootstrap
+          - name: edge2Bootstrap
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{edge2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                  $ModuleDir = 'C:\AWSQuickstart\Module-Exchange'
+                  $S3KeyPrefix = '{{QSS3KeyPrefix}}'.TrimEnd('/')
+                  Try {
+                      $Null = New-Item -Path $ModuleDir -ItemType 'Directory' -Force -ErrorAction Stop
+                      $Null = Read-S3Object -BucketName '{{QSS3BucketName}}' -Key "$S3KeyPrefix/scripts/Modules/Module-Exchange/Module-Exchange.psm1" -File "$ModuleDir\Module-Exchange.psm1" -Region '{{QSS3BucketRegion}}' -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to download the Exchange PS Module from S3 $_"
+                      Exit 1
+                  }
+                  # install the pinned DSC modules before importing Module-Exchange,
+                  # because its Configuration blocks resolve Import-DscResource when the module is imported
+                  $Modules = @(
+                      @{ Name = 'ComputerManagementDsc'; Version = '10.0.0' },
+                      @{ Name = 'StorageDsc';            Version = '6.0.1' },
+                      @{ Name = 'FailoverClusterDsc';    Version = '2.2.0' },
+                      @{ Name = 'ExchangeDsc';           Version = '2.0.0' }
+                  )
+                  # PowerShell Gallery can have short outages; retry each call, and skip modules already installed at the pinned version
+                  Function Invoke-WithRetry {
+                      Param ([ScriptBlock]$Action, [String]$Description)
+                      For ($Attempt = 1; $Attempt -le 5; $Attempt++) {
+                          Try {
+                              & $Action
+                              Return
+                          } Catch [System.Exception] {
+                              Write-Output "Attempt $Attempt to $Description failed: $_"
+                              If ($Attempt -eq 5) { Exit 1 }
+                              Start-Sleep -Seconds (30 * $Attempt)
+                          }
+                      }
+                  }
+                  If (-not (Get-PackageProvider -ListAvailable -Name 'NuGet' -ErrorAction SilentlyContinue | Where-Object { $_.Version -ge [Version]'2.8.5' })) {
+                      Write-Output 'Installing NuGet Package Provider'
+                      Invoke-WithRetry -Description 'install the NuGet Package Provider' -Action { $Null = Install-PackageProvider -Name 'NuGet' -MinimumVersion '2.8.5' -Force -ErrorAction Stop }
+                  }
+                  Foreach ($Module in $Modules) {
+                      If (Get-Module -ListAvailable -Name $Module.Name | Where-Object { $_.Version -eq [Version]$Module.Version }) {
+                          Write-Output "$($Module.Name) $($Module.Version) is already installed"
+                          Continue
+                      }
+                      If ((Get-PSRepository -Name 'PSGallery').InstallationPolicy -ne 'Trusted') {
+                          Write-Output 'Setting PSGallery Repository to trusted'
+                          Invoke-WithRetry -Description 'set the PSGallery Repository to trusted' -Action { Set-PSRepository -Name 'PSGallery' -InstallationPolicy 'Trusted' -ErrorAction Stop }
+                      }
+                      Write-Output "Installing $($Module.Name) $($Module.Version)"
+                      Invoke-WithRetry -Description "install $($Module.Name) $($Module.Version)" -Action { Install-Module -Name $Module.Name -RequiredVersion $Module.Version -Force -ErrorAction Stop }
+                  }
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Invoke-PreConfig
+                  Invoke-LcmConfig
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: edge2Media
+          - name: edge2Media
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 7200
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{edge2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '7200'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Receive-ExchangeMedia -ExchangeSource '{{ExchangeSource}}'
+                  Receive-Prerequisites -VisualC2012Source '{{VisualC2012Source}}' -VisualC2013Source '{{VisualC2013Source}}' -UrlRewriteSource '{{UrlRewriteSource}}'
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: edge2Mof
+          - name: edge2Mof
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{edge2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  $DaSecret = Get-SecretInfo -Domain '{{EdgeNode2NetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
+                  Set-EdgeDscConfiguration -AdministratorPassword $DaSecret.UserPassword -DomainDNSName '{{DomainDNSName}}' -InstanceNetBIOSName '{{EdgeNode2NetBIOSName}}' -VisualC2012Source '{{VisualC2012Source}}'
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: edge2Run
+          - name: edge2Run
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 10800
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{edge2InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '10800'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Start-DscConfiguration 'C:\AWSQuickstart\ConfigInstance' -Wait -Verbose -Force
+                  Invoke-DscStatusCheck
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: edgeDns
+          - name: edgeDns
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 3600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node1InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '3600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  $DaSecret = Get-SecretInfo -Domain '{{DomainNetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
+                  Add-EdgeDnsRecord -DaCredentials $DaSecret.DomainCredentials -DomainDNSName '{{DomainDNSName}}' -EdgeNetBIOSName '{{EdgeNode1NetBIOSName}}' -EdgePrivateIP '{{EdgeNode1PrivateIP}}'
+                  Add-EdgeDnsRecord -DaCredentials $DaSecret.DomainCredentials -DomainDNSName '{{DomainDNSName}}' -EdgeNetBIOSName '{{EdgeNode2NetBIOSName}}' -EdgePrivateIP '{{EdgeNode2PrivateIP}}'
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: cleanupSetupAccount
+          - name: cleanupSetupAccount
+            # Node1 ran /PrepareAD, so it holds the record of the groups the setup account was added to
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 600
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              InstanceIds:
+                - '{{node1InstanceId.InstanceId}}'
+              Parameters:
+                executionTimeout: '600'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  $DaSecret = Get-SecretInfo -Domain '{{DomainNetBIOSName}}' -SecretArn '{{ExchangeAdminSecretArn}}'
+                  Remove-SetupAccountGroups -DaCredentials $DaSecret.DomainCredentials
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: cleanupInstances
+          - name: cleanupInstances
+            # Every instance of this stack, in parallel: firewall on, LCM defaults, build files and certificate removed
+            action: aws:runCommand
+            onFailure: step:signalfailure
+            timeoutSeconds: 1800
+            inputs:
+              DocumentName: AWS-RunPowerShellScript
+              Targets:
+                - Key: tag:aws:cloudformation:stack-name
+                  Values:
+                    - '{{StackName}}'
+              MaxConcurrency: '100%'
+              MaxErrors: '0'
+              Parameters:
+                executionTimeout: '1800'
+                commands: |-
+                  Try {
+                      Import-Module -Name 'C:\AWSQuickstart\Module-Exchange\Module-Exchange.psm1' -Force -ErrorAction Stop
+                  } Catch [System.Exception] {
+                      Write-Output "Failed to import the Exchange PS Module $_"
+                      Exit 1
+                  }
+                  Invoke-Cleanup
+              CloudWatchOutputConfig:
+                CloudWatchOutputEnabled: true
+                CloudWatchLogGroupName: !Ref QuickStartLogs
+            nextStep: configureImdsV2
+          - name: configureImdsV2
+            # require IMDSv2 on every instance of this stack at the end of the build
+            action: aws:executeScript
+            onFailure: step:signalfailure
+            timeoutSeconds: 600
+            maxAttempts: 3
+            inputs:
+              Runtime: python3.11
+              Handler: handler
+              InputPayload:
+                StackName: '{{StackName}}'
+              Script: |-
+                import boto3
+
+
+                def handler(events, context):
+                    ec2 = boto3.client('ec2')
+                    paginator = ec2.get_paginator('describe_instances')
+                    ids = []
+                    for page in paginator.paginate(Filters=[
+                            {'Name': 'tag:aws:cloudformation:stack-name', 'Values': [events['StackName']]},
+                            {'Name': 'instance-state-name', 'Values': ['pending', 'running', 'stopping', 'stopped']}]):
+                        for reservation in page['Reservations']:
+                            for instance in reservation['Instances']:
+                                ids.append(instance['InstanceId'])
+                                if instance.get('MetadataOptions', {}).get('HttpTokens') != 'required':
+                                    ec2.modify_instance_metadata_options(
+                                        InstanceId=instance['InstanceId'], HttpTokens='required', HttpEndpoint='enabled')
+                    return {'InstanceIds': ids}
             nextStep: signalsuccess
           - name: signalsuccess
             action: aws:executeAwsApi
@@ -1440,7 +2481,7 @@ Resources:
             inputs:
               Service: cloudformation
               Api: SignalResource
-              LogicalResourceId: ExchangeNode2
+              LogicalResourceId: ExchangeConfigurationComplete
               StackName: '{{StackName}}'
               Status: SUCCESS
               UniqueId: '{{node2InstanceId.InstanceId}}'
@@ -1450,15 +2491,29 @@ Resources:
             inputs:
               Service: cloudformation
               Api: SignalResource
-              LogicalResourceId: ExchangeNode2
+              LogicalResourceId: ExchangeConfigurationComplete
               StackName: '{{StackName}}'
               Status: FAILURE
               UniqueId: '{{node2InstanceId.InstanceId}}'
+  ExchangeConfigurationComplete:
+    # Signalled by the AWSQuickstartExchange automation (success or failure) when all instances are configured.
+    # Depends on the Node1/Node2 volume attachments so the stack never waits on a node without its disks.
+    # Node3's volumes are conditional and cannot be listed here; they attach long before the automation needs them.
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn:
+    - ExchangeNode1Volume1Attachment
+    - ExchangeNode1Volume2Attachment
+    - ExchangeNode2Volume1Attachment
+    - ExchangeNode2Volume2Attachment
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT240M
   loadBalancer:
     Condition: DeployLoadBalancer
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
     DependsOn:
-    - ExchangeNode2
+    - ExchangeConfigurationComplete
     Properties:
       Scheme: internal
       Subnets:
@@ -1815,6 +2870,12 @@ Resources:
       AutoConfigurationEnabled: true
     DependsOn: ExchangeResourceGroup
 Outputs:
+  AutomationDocumentName:
+    Description: SSM Automation document that configures the instances (can be re-run manually)
+    Value: !Ref AWSQuickstartExchange
+  AutomationAssumeRoleArn:
+    Description: Role to pass as AutomationAssumeRole when starting the automation manually
+    Value: !GetAtt ExchangeAutomationRole.Arn
   DomainAdmin:
     Description: Domain administrator account
     Value:

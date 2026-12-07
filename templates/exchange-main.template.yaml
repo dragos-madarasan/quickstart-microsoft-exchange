@@ -47,12 +47,6 @@ Metadata:
           - ADServer2NetBIOSName
           - ADServer2PrivateIP
       - Label:
-          default: Remote Desktop Gateway Configuration
-        Parameters:
-          - RDGWCIDR
-          - RDGWInstanceType
-          - NumberOfRDGWHosts
-      - Label:
           default: Exchange Server Configuration
         Parameters:
           - EnableBackups
@@ -176,8 +170,6 @@ Metadata:
         default: Deploy Edge servers    
       KeyPairName:
         default: Key pair name
-      NumberOfRDGWHosts:
-        default: Number of RDGW Hosts
       NumberOfAZs:
         default: Number of Availability Zones
       PrivateSubnet1CIDR:
@@ -198,10 +190,6 @@ Metadata:
         default: Quick Start S3 bucket region
       QSS3KeyPrefix:
         default: Quick Start S3 key prefix
-      RDGWInstanceType:
-        default: Remote Desktop Gateway instance type
-      RDGWCIDR:
-        default: Allowed Remote Desktop Gateway external access CIDR
       SetupAppInsightsMonitoring:
         default: Setup Application Insights Monitoring
       ThirdAZ:
@@ -491,16 +479,6 @@ Parameters:
     Description: Public/private key pairs allow you to securely connect to your instance
       after it launches.
     Type: AWS::EC2::KeyPair::KeyName
-  NumberOfRDGWHosts:
-    AllowedValues:
-      - '0'
-      - '1'
-      - '2'
-      - '3'
-      - '4'
-    Default: '0'
-    Description: The number of Remote Desktop Gateway hosts to create.
-    Type: String
   NumberOfAZs:
     AllowedValues:
       - "2"
@@ -560,38 +538,6 @@ Parameters:
     Default: quickstart-microsoft-exchange/
     Description: The S3 key name prefix used to simulate a folder for your copy of Quick Start assets, if you decide to customize or extend the Quick Start for your own use.
       This prefix can include numbers, lowercase letters, uppercase letters, hyphens, and forward slashes, but should not start or end with a forward slash (which is automatically added).
-    Type: String
-  RDGWCIDR:
-    AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])(\/([0-9]|[1-2][0-9]|3[0-2]))$'
-    ConstraintDescription: CIDR block parameter must be in the form x.x.x.x/x
-    Description: The allowed CIDR Block for external access to the Remote Desktop Gateways.
-    Type: String
-  RDGWInstanceType:
-    AllowedValues:
-      - t2.small
-      - t2.medium
-      - t2.large
-      - t3.micro
-      - t3.small
-      - t3.medium
-      - t3.large
-      - t3.xlarge
-      - t3.2xlarge
-      - t3a.micro
-      - t3a.small
-      - t3a.medium
-      - t3a.large
-      - t3a.xlarge
-      - t3a.2xlarge
-      - m5.large
-      - m5.xlarge
-      - m5.2xlarge
-      - m5.4xlarge
-      - m5a.large
-      - m5a.xlarge
-      - m5a.2xlarge
-    Default: t3.large
-    Description: The Amazon EC2 instance type for the Remote Desktop Gateway instances.
     Type: String
   SetupAppInsightsMonitoring:
     AllowedValues:
@@ -684,10 +630,6 @@ Conditions:
   IsTwoAz: !Equals
     - !Ref 'ThirdAZ'
     - 'no'
-  IncludeRDGW: !Not
-    - !Equals
-      - !Ref NumberOfRDGWHosts
-      - '0'
   UsingDefaultBucket: !Equals [!Ref QSS3BucketName, 'aws-quickstart']
   AppInsightsEnabled: !Equals [!Ref SetupAppInsightsMonitoring, true]
 Resources:
@@ -696,7 +638,7 @@ Resources:
     Properties:
       TemplateURL:
         Fn::Sub:
-          - 'https://${S3Bucket}.s3.${S3Region}.${AWS::URLSuffix}/${QSS3KeyPrefix}submodules/quickstart-aws-vpc/templates/aws-vpc.template.yaml'
+          - 'https://${S3Bucket}.s3.${S3Region}.${AWS::URLSuffix}/${QSS3KeyPrefix}templates/aws-vpc.template.yaml'
           - S3Region: !If
               - UsingDefaultBucket
               - !Ref AWS::Region
@@ -728,7 +670,7 @@ Resources:
     Properties:
       TemplateURL:
         Fn::Sub:
-          - 'https://${S3Bucket}.s3.${S3Region}.${AWS::URLSuffix}/${QSS3KeyPrefix}submodules/quickstart-microsoft-activedirectory/templates/ad-1.template'
+          - 'https://${S3Bucket}.s3.${S3Region}.${AWS::URLSuffix}/${QSS3KeyPrefix}submodules/cfn-ps-microsoft-activedirectory/templates/ad-1.template.yaml'
           - S3Region: !If
               - UsingDefaultBucket
               - !Ref AWS::Region
@@ -751,41 +693,17 @@ Resources:
         KeyPairName: !Ref 'KeyPairName'
         PrivateSubnet1ID: !GetAtt 'VPCStack.Outputs.PrivateSubnet1AID'
         PrivateSubnet2ID: !GetAtt 'VPCStack.Outputs.PrivateSubnet2AID'
-        QSS3BucketName: !Ref 'QSS3BucketName'
-        QSS3BucketRegion: !Ref 'QSS3BucketRegion'
-        QSS3KeyPrefix: !Sub '${QSS3KeyPrefix}submodules/quickstart-microsoft-activedirectory/'
+        # The AD template uses these values as given, so pass the resolved bucket name and region
+        QSS3BucketName: !If
+          - UsingDefaultBucket
+          - !Sub '${QSS3BucketName}-${AWS::Region}'
+          - !Ref QSS3BucketName
+        QSS3BucketRegion: !If
+          - UsingDefaultBucket
+          - !Ref AWS::Region
+          - !Ref QSS3BucketRegion
+        QSS3KeyPrefix: !Sub '${QSS3KeyPrefix}submodules/cfn-ps-microsoft-activedirectory/'
         VPCCIDR: !Ref 'VPCCIDR'
-        VPCID: !GetAtt 'VPCStack.Outputs.VPCID'
-  RDGWStack:
-    Type: AWS::CloudFormation::Stack
-    Condition: IncludeRDGW
-    Properties:
-      TemplateURL:
-        Fn::Sub:
-          - 'https://${S3Bucket}.s3.${S3Region}.${AWS::URLSuffix}/${QSS3KeyPrefix}submodules/quickstart-microsoft-rdgateway/templates/rdgw-domain.template'
-          - S3Region: !If
-              - UsingDefaultBucket
-              - !Ref AWS::Region
-              - !Ref QSS3BucketRegion
-            S3Bucket: !If
-              - UsingDefaultBucket
-              - !Sub '${QSS3BucketName}-${AWS::Region}'
-              - !Ref QSS3BucketName
-      Parameters:
-        DomainAdminPassword: !Ref 'DomainAdminPassword'
-        DomainAdminUser: !Ref 'DomainAdminUser'
-        DomainDNSName: !Ref 'DomainDNSName'
-        DomainMemberSGID: !GetAtt 'ADStack.Outputs.DomainMemberSGID'
-        DomainNetBIOSName: !Ref 'DomainNetBIOSName'
-        KeyPairName: !Ref 'KeyPairName'
-        NumberOfRDGWHosts: !Ref 'NumberOfRDGWHosts'
-        PublicSubnet1ID: !GetAtt 'VPCStack.Outputs.PublicSubnet1ID'
-        PublicSubnet2ID: !GetAtt 'VPCStack.Outputs.PublicSubnet2ID'
-        QSS3BucketName: !Ref 'QSS3BucketName'
-        QSS3BucketRegion: !Ref 'QSS3BucketRegion'
-        QSS3KeyPrefix: !Sub '${QSS3KeyPrefix}submodules/quickstart-microsoft-rdgateway/'
-        RDGWInstanceType: !Ref 'RDGWInstanceType'
-        RDGWCIDR: !Ref 'RDGWCIDR'
         VPCID: !GetAtt 'VPCStack.Outputs.VPCID'
   ExchangeStack:
     Type: AWS::CloudFormation::Stack
